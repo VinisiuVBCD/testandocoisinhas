@@ -1,0 +1,957 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clareira</title>
+<meta name="claude:search" content="Protótipo de jogo para PC em que um andarilho com tocha caminha por um bosque à noite, visto em câmera isométrica. Grama, árvores, pedras e personagem são feitos de caracteres soltos posicionados no espaço 3D.">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#000;color:#aeb8c8;font:13px/1.6 ui-monospace,Consolas,monospace}
+canvas{display:block}
+#hud{position:fixed;left:16px;bottom:14px;border:1px solid #2a3345;background:#000c;padding:8px 12px;pointer-events:none;user-select:none}
+#hud b,#fps b{color:#ffb765;font-weight:600}
+#fps{position:fixed;left:16px;top:14px;border:1px solid #2a3345;background:#000c;padding:6px 12px;pointer-events:none;user-select:none}
+</style>
+</head>
+<body>
+<div id="hud"><b>WASD</b> andar · <b>Shift</b> correr · <b>roda do mouse</b> zoom · <b>T</b> sombra da tocha</div>
+<div id="fps">medindo FPS…</div>
+<script type="module">
+const warn = t => { document.getElementById('hud').textContent = t; };
+let THREE;
+try { THREE = await import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js'); }
+catch (e) { warn('Não consegui carregar a biblioteca 3D. Confira a internet e recarregue.'); throw e; }
+
+let renderer;
+try { renderer = new THREE.WebGLRenderer({ antialias: false }); }
+catch (e) { warn('Este navegador não abriu o 3D (WebGL). Ligue a aceleração de hardware.'); throw e; }
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.domElement.addEventListener('webglcontextlost', () => warn('A placa de vídeo interrompeu o 3D. Recarregue a página.'));
+document.body.prepend(renderer.domElement);
+
+let seed = 7;
+const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const pick = s => s[Math.floor(rnd() * s.length)];
+const V = THREE.Vector3, col = new THREE.Color();
+const R = 22;
+const MOON = new V(-.65, .55, -.3).normalize();
+
+/* ---------- atlas de letras: fonte fina, sem contorno ---------- */
+const CHARS = "|/\\!il1()';,.:*+x%&#8@0ocvwkzsY^S3QaBd-_A=$OHMm";
+const CELL = 40;
+const atlas = document.createElement('canvas');
+atlas.width = CELL * CHARS.length; atlas.height = CELL;
+const g = atlas.getContext('2d');
+g.font = '34px Consolas, "DejaVu Sans Mono", monospace';
+g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillStyle = '#fff';
+[...CHARS].forEach((c, i) => g.fillText(c, i * CELL + CELL / 2, CELL / 2 + 1));
+const font = new THREE.CanvasTexture(atlas);
+font.generateMipmaps = false; font.minFilter = THREE.LinearFilter;
+
+/* ---------- material das letras: cada uma é um quadradinho virado pra câmera ---------- */
+const uni = {
+  tFont: { value: font }, uCount: { value: CHARS.length }, uTime: { value: 0 },
+  uFade: { value: new Array(65).fill(1) }, uGrow: { value: 1 }, uShadow: { value: 1 }, uOcc: { value: Array.from({ length: 8 }, () => new THREE.Vector4()) }, uPlayer: { value: new V() }, uTorch: { value: new V() }, uFlick: { value: 1 }, uMoon: { value: MOON }, uMesa: { value: new THREE.Vector4() },
+  uCell: { value: new THREE.Vector2(.066, .088) }, // tamanho da casa do grid, em unidades do mundo
+  uRamp: { value: [...":;=+xoS08#"].map(c => CHARS.indexOf(c)) } // do mais vazado ao mais cheio
+};
+const material = new THREE.ShaderMaterial({
+  uniforms: uni, transparent: true,
+  vertexShader: `
+    attribute vec3 aPos, aNor, aCol;
+    attribute float aTree; uniform float uFade[65]; varying float vFade;
+    attribute vec4 aData; // tamanho, letra, ângulo, tipo (0 parado, 1 grama, 2 brilha)
+    uniform float uTime, uCount, uFlick, uGrow, uShadow; uniform vec4 uOcc[8]; /* x, z, raio, altura; o primeiro é o personagem */ uniform vec3 uPlayer, uTorch, uMoon; uniform vec4 uMesa; /* x, z, raio, altura do platô */ uniform vec2 uCell; uniform float uRamp[10];
+    varying vec2 vUv; varying vec3 vCol; varying float vBold;
+    void main(){
+      vec3 p = aPos; float ang = aData.z, kind = aData.w;
+      if (kind > 0.5 && kind < 1.5) { // a raiz (p) não se mexe: só muda o ângulo
+        float w = sin(uTime*1.5 + p.x*0.5 + p.z*0.35) + 0.5*sin(uTime*2.7 + p.z*1.1);
+        ang += w * 0.2;
+        vec2 away = p.xz - uPlayer.xz;
+        float push = (1.0 - smoothstep(0.25, 1.1, length(away))) * step(abs(p.y - uPlayer.y), 0.8);
+        ang += (away.x - away.y > 0.0 ? -1.0 : 1.0) * push * 1.0;
+      }
+      vec3 light = vec3(1.0); float wallShadow = 1.0; float alpha = 1.0;
+      if (kind > 5.5) { // água: aNor é a direção da correnteza
+        float seed = fract(sin(dot(aPos.xz, vec2(12.9898, 78.233))) * 43758.5453);
+        if (kind < 6.5) { // escorre um trecho curto e recomeça, sumindo nas pontas
+          float life = fract(uTime * (0.32 + seed * 0.2) + seed);
+          p += aNor * (life - 0.5) * 1.5;
+          alpha = smoothstep(0.0, 0.25, life) * smoothstep(1.0, 0.7, life);
+        }
+        vec3 t = uTorch - p; float near = pow(max(1.0 - length(t) / 8.5, 0.0), 1.7);
+        // reflexo da tocha: um rastro dourado na água, do lado de cá (virado pra câmera)
+        vec2 d = p.xz - uTorch.xz - vec2(0.7071) * uTorch.y * 1.3;
+        float along = dot(d, vec2(0.7071)), across = dot(d, vec2(0.7071, -0.7071));
+        float glint = exp(-along * along / 11.0 - across * across / 0.6) * (0.55 + 0.45 * sin(p.x * 9.0 + p.z * 7.0 - uTime * 6.0));
+        light = vec3(1.0) + vec3(5.5, 3.0, 0.6) * near * uFlick + vec3(5.0, 3.0, 0.9) * max(glint, 0.0) * uFlick;
+        if (kind > 6.5) alpha = pow(max(sin(uTime * (1.3 + seed * 2.2) + seed * 40.0), 0.0), 6.0);
+      }
+      if (kind < 1.5 || (kind > 2.5 && kind < 5.5)) {
+        float dif = max(dot(aNor, uMoon), 0.0);
+        light = vec3(0.34, 0.50, 0.62) + vec3(0.55, 0.80, 1.0) * dif;
+        vec3 t = uTorch - p; float d = length(t);
+        float near = pow(max(1.0 - d / 8.5, 0.0), 1.7);
+        float sh = 1.0; // sombra da tocha: o caminho até ela passa por algum obstáculo?
+        for (int i = 0; uShadow > 0.5 && near > 0.002 && i < 8; i++) {
+          vec4 o = uOcc[i];
+          if (o.z <= 0.0 || (i == 0 && kind > 2.5)) continue;
+          if (distance(p.xz, o.xy) < o.z * 1.35 || distance(uTorch.xz, o.xy) < o.z) continue;
+          vec2 way = p.xz - uTorch.xz;
+          float along = clamp(dot(o.xy - uTorch.xz, way) / max(dot(way, way), 0.001), 0.0, 1.0);
+          float miss = distance(uTorch.xz + way * along, o.xy);
+          // se o raio de luz passa por cima do objeto, não há sombra: objeto baixo = sombra curta
+          float ray = mix(uTorch.y, p.y, along);
+          float side = smoothstep(o.z * 0.8, o.z * 1.25, miss);
+          float over = smoothstep(o.w - 0.25, o.w + 0.15, ray);
+          sh = min(sh, 0.06 + 0.94 * max(side, over));
+        }
+        // o platô também faz sombra da tocha: de baixo não se ilumina o topo; de cima, o pé do paredão fica escuro
+        if (uShadow > 0.5 && near > 0.002) {
+          float dp = distance(p.xz, uMesa.xy);
+          vec2 d2 = p.xz - uTorch.xz, o2 = uTorch.xz - uMesa.xy;
+          if (uTorch.y < uMesa.w && p.y > uMesa.w - 0.15 && dp < uMesa.z + 0.3) sh = min(sh, 0.1);
+          if (uTorch.y > uMesa.w && length(o2) < uMesa.z && dp > uMesa.z + 0.45) {
+            float a2 = dot(d2, d2), b2 = dot(o2, d2), c2 = dot(o2, o2) - uMesa.z * uMesa.z;
+            float cross2 = (-b2 + sqrt(max(b2 * b2 - a2 * c2, 0.0))) / a2; // onde o raio sai de cima do platô
+            sh = min(sh, 0.1 + 0.9 * smoothstep(uMesa.w - 0.3, uMesa.w + 0.1, mix(uTorch.y, p.y, cross2)));
+          }
+        }
+        wallShadow = sh;
+        light *= 1.0 - (1.0 - sh) * 0.65 * smoothstep(0.0, 0.12, near); // sombra mais marcada
+        light += sh * (kind > 2.5 ? 0.11 : aData.y < -0.5 ? 0.45 : 1.0) * vec3(5.0, 2.55, 0.45) * near * uFlick * (0.35 + 0.65 * max(dot(aNor, t / d), 0.0));
+        // sombra do personagem, do lado oposto à lua
+        if (kind > 2.5) light += vec3(1.1, 1.05, 1.0) * pow(max(dot(aNor, normalize(vec3(-0.15, 0.6, 0.75))), 0.0), 1.5) + 0.28;
+        vec2 q = p.xz - uPlayer.xz; vec2 dir = -normalize(uMoon.xz);
+        float along = dot(q, dir), side = abs(q.x*dir.y - q.y*dir.x);
+        if (kind < 2.5 && abs(p.y - uPlayer.y) < 0.5 && along > 0.2 && along < 2.6 && side < 0.38) light *= 0.45;
+      }
+      if (kind < 0.5 && aData.y < -0.5) { // paredão: normal entortada pelo heightmap
+        vec3 along = vec3(-aNor.z, 0.0, aNor.x);
+        vec3 bump = normalize(aNor - along * aData.x * 1.5 - vec3(0.0, 1.0, 0.0) * aData.z * 1.5);
+        vec3 t = uTorch - p; float d = length(t);
+        float near = pow(max(1.0 - d / 8.5, 0.0), 1.7);
+        float key = max(dot(bump, normalize(vec3(-0.35, 0.65, 0.68))), 0.0); // luar rebatido, do alto à esquerda
+        float hit = max(dot(bump, t / d), 0.0);
+        light = vec3(0.16, 0.22, 0.30) + vec3(0.55, 0.72, 0.95) * pow(key, 2.0) * 1.3
+              + wallShadow * vec3(5.0, 2.7, 0.7) * near * uFlick * (0.04 + 0.96 * hit * hit) * 0.8;
+      }
+      vFade = uFade[int(aTree + 0.5)] * alpha;
+      vCol = pow(aCol * light, vec3(0.74)) * (aData.y < -0.5 ? 1.18 : 1.0);
+      vBold = aData.y < -0.5 ? 2.2 : 1.3;
+      float size = aData.x * (kind < 1.5 ? uGrow : 1.0); // cenário cresce quando a câmera se afasta
+      if (kind > 0.5 && kind < 1.5) // capim amassado em volta do personagem, pra aparecerem os pés e a barra
+        size *= mix(0.32, 1.0, max(smoothstep(0.5, 1.6, distance(p.xz, uPlayer.xz)), step(0.8, abs(p.y - uPlayer.y))));
+      vec2 c = position.xy * size;
+      if (kind > 0.5 && kind < 1.5) c.y += 0.38 * size; // gira em torno da base do traço
+      float s = sin(ang), k = cos(ang);
+      vec4 mv = viewMatrix * vec4(p, 1.0);
+      mv.xy += vec2(c.x*k - c.y*s, c.x*s + c.y*k);
+      if (kind > 4.5 && kind < 5.5) mv.z += dot(aNor, vec3(viewMatrix[0][2], viewMatrix[1][2], viewMatrix[2][2])) > 0.0 ? 0.2 : 0.0; // capa: na frente do tronco só quando vista de costas
+      else if (kind > 2.5 && kind < 5.5) mv.z += 0.14;
+      float glyph = aData.y;
+      if (glyph < -0.5) { // grid: mesma casa = mesma letra, então amostras empilhadas não viram borrão
+        vec2 anchor = (viewMatrix * vec4(kind > 2.5 ? uPlayer : vec3(0.0), 1.0)).xy;
+        vec2 cell = floor((viewMatrix * vec4(p, 1.0)).xy / uCell - anchor / uCell);
+        mv.xy = anchor + (cell + 0.5) * uCell + position.xy * uCell.y * 1.25;
+        float h = fract(sin(dot(cell, vec2(12.9898, 78.233))) * 43758.5453);
+        float lum = dot(vCol, vec3(0.3, 0.6, 0.1));
+        glyph = uRamp[int(clamp(floor(lum * 9.0 + h * 5.0 - 1.0), 0.0, 9.0))];
+      }
+      if (glyph < -0.5 && kind > 2.5) { // volume: a luz vem da esquerda; o que vira pro lado escurece
+        vec3 face = normalize(mat3(viewMatrix) * aNor);
+        float tone = 0.62 + 0.75 * smoothstep(-0.75, 0.75, -face.x * 0.9 + face.y * 0.45);
+        vCol *= tone * mix(0.45, 1.0, smoothstep(0.15, 0.65, abs(face.z)));
+      }
+      gl_Position = projectionMatrix * mv;
+      vec3 toCam = vec3(viewMatrix[0][2], viewMatrix[1][2], viewMatrix[2][2]);
+      if ((kind < 0.5 || (kind > 2.5 && kind < 4.5)) && dot(aNor, toCam) < -0.08) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      vUv = vec2((glyph + position.x + 0.5) / uCount, position.y + 0.5);
+    }`,
+  fragmentShader: `
+    uniform sampler2D tFont; varying vec2 vUv; varying vec3 vCol; varying float vFade; varying float vBold;
+    void main(){
+      float a = texture2D(tFont, vUv).a;
+      if (a < 0.2) discard;
+      gl_FragColor = vec4(vCol, min(a * vBold, 1.0) * vFade);
+    }`
+});
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const quad = new THREE.PlaneGeometry(1, 1);
+function cloud(max, dynamic) {
+  const geo = new THREE.InstancedBufferGeometry();
+  geo.index = quad.index; geo.setAttribute('position', quad.attributes.position);
+  const at = {};
+  for (const [name, n] of [['aPos', 3], ['aNor', 3], ['aCol', 3], ['aData', 4], ['aTree', 1]]) {
+    at[name] = new THREE.InstancedBufferAttribute(new Float32Array(max * n), n);
+    if (dynamic) at[name].setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute(name, at[name]);
+  }
+  geo.instanceCount = 0;
+  const mesh = new THREE.Mesh(geo, material); mesh.frustumCulled = false; scene.add(mesh);
+  return {
+    geo, at, mesh, tree: 0,
+    set(i, p, n, color, shade, size, ch, ang = 0, kind = 0) {
+      at.aPos.setXYZ(i, p.x, p.y, p.z); at.aNor.setXYZ(i, n.x, n.y, n.z);
+      at.aCol.setXYZ(i, color.r * shade, color.g * shade, color.b * shade);
+      at.aData.setXYZW(i, size, CHARS.indexOf(ch), ang, kind);
+      at.aTree.setX(i, this.tree);
+    },
+    add(...a) { if (geo.instanceCount < max) this.set(geo.instanceCount++, ...a); },
+    shuffle() { // ordem aleatória: cortar o fim da lista afina tudo por igual
+      for (let i = geo.instanceCount - 1; i > 0; i--) {
+        const j = Math.floor(rnd() * (i + 1));
+        for (const k in at) {
+          const arr = at[k].array, n = at[k].itemSize;
+          for (let c = 0; c < n; c++) { const t = arr[i*n+c]; arr[i*n+c] = arr[j*n+c]; arr[j*n+c] = t; }
+        }
+      }
+    },
+    flush() { for (const k in at) at[k].needsUpdate = true; }
+  };
+}
+const ground = cloud(230000), props = cloud(260000); // chão primeiro, árvores e pedras depois
+let world = ground;
+const hsl = (h, s, l) => col.setHSL(h, s, l, THREE.LinearSRGBColorSpace);
+
+/* ---------- riacho: segue o anel vazio em volta da ilha e sai pelo bosque ---------- */
+const CREEK = new THREE.CatmullRomCurve3([[-34, 17], [-19, 12.5], [-10.7, 7.7], [-2, 8.9], [5.8, 4.8], [9.9, -3], [9.2, -10.5], [11, -19], [8, -34]]
+  .map(([x, z]) => new THREE.Vector3(x, 0, z)));
+const creekPts = CREEK.getSpacedPoints(160);
+const creekHalf = k => 1.15 + .35 * Math.sin(k * .21) + .15 * Math.sin(k * .57); // largura irregular
+// distância até a beira d'água (< 0 dentro), calculada uma vez numa grade pra consulta ser barata
+const CG = 321, CS = 80 / (CG - 1), creekGrid = new Float32Array(CG * CG);
+for (let i = 0; i < CG; i++) for (let j = 0; j < CG; j++) {
+  const x = -40 + i * CS, z = -40 + j * CS;
+  let best = 99;
+  creekPts.forEach((q, k) => { best = Math.min(best, Math.hypot(x - q.x, z - q.z) - creekHalf(k)); });
+  creekGrid[i * CG + j] = best;
+}
+function creekD(x, z) {
+  const u = Math.min(CG - 1.001, Math.max(0, (x + 40) / CS)), v = Math.min(CG - 1.001, Math.max(0, (z + 40) / CS));
+  const i = u | 0, j = v | 0, a = u - i, b = v - j, g = (p, q) => creekGrid[p * CG + q];
+  return (g(i, j) * (1 - a) + g(i + 1, j) * a) * (1 - b) + (g(i, j + 1) * (1 - a) + g(i + 1, j + 1) * a) * b;
+}
+
+/* ---------- relevo: colinas suaves + um platô de pedra com rampa ---------- */
+const MESA = { x: -6.5, z: -7.5, r: 4.5, h: 3 }, RAMP = { u0: 4.2, u1: 10.4, w: 1.5 }; // a rampa sai pro lado +x
+const MESA_ID = 60; // índice em uFade, depois das árvores
+const HILLS = [[10, 11.5, 2.6, 3.8], [-11.5, 13, 3, 4.5], [15, -13, 3, 4.5]]; // x, z, altura, largura
+const hills = (x, z) => THREE.MathUtils.smoothstep(creekD(x, z), .2, 3) * HILLS.reduce((s, [hx, hz, h, w]) => s + h * Math.exp(-((x - hx) ** 2 + (z - hz) ** 2) / (w * w)), 0);
+const edge = a => MESA.r * (1 + .1 * Math.sin(3 * a) + .06 * Math.sin(7 * a + 1)); // contorno irregular
+const rampH = u => MESA.h * Math.min(1, (RAMP.u1 - u) / (RAMP.u1 - RAMP.u0));
+const onRamp = (x, z) => x - MESA.x >= RAMP.u0 && x - MESA.x < RAMP.u1 && Math.abs(z - MESA.z) < RAMP.w;
+const onMesa = (x, z) => Math.hypot(x - MESA.x, z - MESA.z) < edge(Math.atan2(z - MESA.z, x - MESA.x));
+const H = (x, z) => onRamp(x, z) ? rampH(x - MESA.x) : onMesa(x, z) ? MESA.h : hills(x, z);
+uni.uMesa.value.set(MESA.x, MESA.z, MESA.r, MESA.h);
+
+/* ---------- onde ficam árvores e pedras (e as sombras que elas fazem) ---------- */
+const trees = [[-7,-2,6],[-3,4,5.5],[5,-5,6.5],[11.2,4,5],[-11,7,5.5],[1,-11,5],[12,-6,6],[-13,-8,6.5],
+  [-5,-13,5],[14,9,5.5],[6,12,4.5],[-16,1,6],[18,-1,5],[-9,14,5],[-8.6,-9.4,4.2]]; // a última fica em cima do platô
+for (let i = 0; i < 44; i++) {
+  const a = i / 44 * Math.PI * 2 + rnd() * .1, r = R + 1 + rnd() * 4;
+  trees.push([Math.cos(a) * r, Math.sin(a) * r, 4 + rnd() * 3]);
+}
+const rocks = [[-5,-5,.9],[6,6,.6],[4.5,-11,1.1],[-9,2,.6],[11,0,.8]];
+for (let i = trees.length - 1; i >= 0; i--) if (creekD(trees[i][0], trees[i][1]) < 1) trees.splice(i, 1); // nada de árvore na água
+const solids = [...trees.map(([x, z]) => ({ x, z, r: .35 })), ...rocks.map(([x, z, r]) => ({ x, z, r }))];
+function moonlit(x, y, z) { // anda em direção à lua e vê se esbarra numa copa
+  for (const [tx, tz, h] of trees) {
+    let k = ((tx - x) * MOON.x + (tz - z) * MOON.z) / (MOON.x * MOON.x + MOON.z * MOON.z);
+    if (k < .5) continue;
+    const t = (y + MOON.y * k - H(tx, tz) - 1.15) / h;
+    if (t < 0 || t > 1) continue;
+    const d = Math.hypot(x + MOON.x * k - tx, z + MOON.z * k - tz);
+    if (d < h * .15 * Math.sin(Math.PI * (.12 + t * .85))) return .3;
+  }
+  for (let k = .3; k < 6; k += .3) // o próprio terreno também tapa a lua
+    if (H(x + MOON.x * k, z + MOON.z * k) > y + MOON.y * k + .05) return .42;
+  return 1;
+}
+
+/* ---------- grama, terra e flores ---------- */
+const bare = (x, z) => Math.sin(x * .55 + 2 * Math.sin(z * .31)) * Math.sin(z * .63 + Math.sin(x * .4)) > .76;
+const flow = (x, z) => Math.sin(x * .42 + 1.7 * Math.sin(z * .23)) + Math.cos(z * .37 + 1.3 * Math.sin(x * .19));
+const p = new V(), n = new V(), UP = new V(0, 1, 0);
+// letra deitada no terreno: sobe até a altura do chão, pega a inclinação (exagerada, pra lua desenhar o relevo)
+const gn = new V();
+function lay(p, color, shade, ...rest) {
+  if (creekD(p.x, p.z) < .15) return; // dentro d'água não há chão seco
+  const { x, z } = p, h = H(x, z), high = onRamp(x, z) || onMesa(x, z);
+  gn.copy(UP);
+  if (!high) gn.set((hills(x - .2, z) - hills(x + .2, z)) * 6, 1, (hills(x, z - .2) - hills(x, z + .2)) * 6).normalize();
+  p.y += h;
+  world.tree = high ? MESA_ID : 0;
+  let relief = high ? 1.1 : 1;
+  if (!high && h > .05) { // colina: topo claro, pé escuro, lado da lua aceso e o outro apagado
+    const toMoon = (hills(x, z) - hills(x + MOON.x * .8, z + MOON.z * .8)); // > 0: desce na direção da lua
+    relief = (1 + h * .3) * THREE.MathUtils.clamp(1 + toMoon * 1.7, .55, 1.8);
+  }
+  world.add(p, gn, color, shade * moonlit(x, p.y, z) * relief, ...rest);
+  world.tree = 0;
+}
+const FIELD = 72, CELLS = 340; // um tufo sorteado dentro de cada quadradinho: cobre tudo sem virar grade
+const patch = (x, z) => .5 + .25 * (Math.sin(x * .47 + 1.9 * Math.sin(z * .29)) + Math.sin(z * .53 + 1.6 * Math.sin(x * .37 + 2)));
+// a gruta fica numa ilha de grama: em volta dela há um anel sem nada, e o bosque continua do outro lado
+const ISLE = { x: -4.5, z: -5.5, r: 14.6, w: 1.5 }; // centro, raio do anel vazio e meia largura dele
+const VOIDS = [[-19, -16, -15, -20, 2.5], [-20, 14, -15, 20, 3], [14, 17, 21, 12, 2.5]]; // outros vazios, lá fora
+function voidDist(x, z) { // < 0 dentro de um vazio
+  const wx = x + .7 * Math.sin(z * .9) + .35 * Math.sin(z * 2.3 + x), wz = z + .7 * Math.sin(x * .8 + 1) + .35 * Math.sin(x * 2.1);
+  const ring = Math.abs(Math.hypot(wx - ISLE.x, wz - ISLE.z) - ISLE.r) - ISLE.w;
+  return VOIDS.reduce((best, [ax, az, bx, bz, r]) => {
+    const k = THREE.MathUtils.clamp(((wx - ax) * (bx - ax) + (wz - az) * (bz - az)) / ((bx - ax) ** 2 + (bz - az) ** 2), 0, 1);
+    return Math.min(best, Math.hypot(wx - ax - (bx - ax) * k, wz - az - (bz - az) * k) - r);
+  }, ring);
+}
+// quanto de grama nasce: 0 no vazio, subindo aos poucos até 1 (cheia)
+const lush = (x, z) => {
+  if (onMesa(x, z) || onRamp(x, z)) return 1;
+  const w = creekD(x, z), ring = THREE.MathUtils.smoothstep(voidDist(x, z), -.2, 3.4);
+  const bank = 1 - THREE.MathUtils.smoothstep(w, 1.2, 3); // capim na beira d'água
+  return THREE.MathUtils.smoothstep(w, -.1, .9) * Math.max(ring, bank);
+};
+function blade(x, z, hue, sat, light, size, lean) {
+  const g = lush(x, z);
+  if (rnd() >= g) return; // vai rareando até sumir
+  size *= .55 + .45 * g; // e as folhas da beirada são menores
+  if (Math.hypot(x - MESA.x - Math.cos(.87) * (MESA.r + .5), z - MESA.z - Math.sin(.87) * (MESA.r + .5)) < .8 + rnd() * .3) return;
+  if (rocks.some(([rx, rz, rr]) => Math.hypot(x - rx, z - rz) < rr)) return;
+  const near = trees.some(([tx, tz]) => Math.abs(x - tx) < .65 && Math.abs(z - tz) < .65);
+  if (near) size *= .55; // capim baixo no pé das árvores, pro tronco aparecer
+  p.set(x, .02 + rnd() * .08, z); hsl(hue, sat, light);
+  const ang = -.3 + flow(x, z) * .32 + lean;
+  lay(p, col, 1, size, "|", ang, 1);
+}
+for (let i = 0; i < CELLS; i++) for (let j = 0; j < CELLS; j++) {
+  const x = ((i + rnd()) / CELLS - .5) * FIELD, z = ((j + rnd()) / CELLS - .5) * FIELD;
+  if (onRamp(x, z) && rnd() < .7) continue; // trilha gasta na rampa
+  const tone = .5 + .5 * Math.sin(x * .23 + Math.cos(z * .31) * 2), m = patch(x, z); // m: manchas claras e escuras
+  blade(x, z, .27 + tone * .13 + rnd() * .03, .28, .045 + m * m * .14 + rnd() * rnd() * .24 + tone * .03,
+    .32 + rnd() * rnd() * .32 + m * .08, (rnd() - .5) * .6);
+}
+for (let k = 0; k < 2600; k++) { // moitas: umas bem claras, outras bem escuras
+  const cx = (rnd() - .5) * FIELD, cz = (rnd() - .5) * FIELD, kind = rnd();
+  if (lush(cx, cz) < .85 || onRamp(cx, cz)) continue; // moitas só onde a grama é cheia
+  const hue = kind < .3 ? .22 + rnd() * .05 : .36 + rnd() * .1, light = kind < .55 ? .2 + rnd() * .14 : .05 + rnd() * .05;
+  for (let i = 0; i < 11; i++) {
+    const dx = (rnd() - .5) * .7, dz = (rnd() - .5) * .7;
+    blade(cx + dx, cz + dz, hue, .32, light * (.75 + rnd() * .5), .42 + rnd() * .34, (dx - dz) * 1.1);
+  }
+}
+for (let i = 0; i < 3500; i++) {
+  const x = (rnd() - .5) * 56, z = (rnd() - .5) * 56;
+  if (!bare(x, z)) continue;
+  p.set(x, 0, z); hsl(.65, .18, .05 + rnd() * .1);
+  lay(p, col, 1, .17 + rnd() * .16, pick("0oo8c:.."));
+}
+for (let i = 0; i < 700; i++) { // pedrinhas da rampa
+  p.set(MESA.x + RAMP.u0 + rnd() * (RAMP.u1 - RAMP.u0), 0, MESA.z + (rnd() - .5) * 2 * RAMP.w);
+  hsl(.62, .12, .1 + rnd() * .2); lay(p, col, 1, .15 + rnd() * .16, pick("0oo8c:.."));
+}
+for (let i = 0; i < 500; i++) {
+  const x = (rnd() - .5) * 56, z = (rnd() - .5) * 56;
+  if (rnd() >= lush(x, z)) continue;
+  p.set(x, .3 + rnd() * .2, z); hsl(.6, .7, .2 + rnd() * .25);
+  lay(p, col, 1, .13 + rnd() * .13, pick("*+.'"));
+}
+
+for (let k = 0; k < 75; k++) {
+  const cx = (rnd() - .5) * 50, cz = (rnd() - .5) * 50;
+  for (let row = 0; row < 6; row++) for (let i = 0; i < 12; i++) {
+    if (rnd() < .45 || Math.hypot((i - 6) / 6, (row - 3) / 3) > 1) continue;
+    const a = (i - 6) * .17, b = (row - 3) * .55; // fileiras retas na tela
+    p.set(cx + (a + b) * .707, .2, cz + (b - a) * .707);
+    hsl(.6, .18, .09 + rnd() * .14);
+    lay(p, col, 1, .27, pick("QQQ0008adc_"));
+  }
+}
+for (let i = 0; i < 350; i++) {
+  const x = (rnd() - .5) * 56, z = (rnd() - .5) * 56;
+  if (rnd() >= lush(x, z)) continue;
+  p.set(x, .45, z); hsl(.58, .25, .25 + rnd() * .45);
+  lay(p, col, 1, .15 + rnd() * rnd() * .26, pick("**o+."));
+}
+
+{ // água
+  const flowDir = new V(), side = new V();
+  const at = (margin = 1) => { // ponto sorteado dentro do leito
+    const k = Math.floor(rnd() * 160), t = (k + rnd()) / 160, q = CREEK.getPointAt(Math.min(1, t));
+    CREEK.getTangentAt(Math.min(1, t), flowDir); side.set(-flowDir.z, 0, flowDir.x);
+    const off = (rnd() * 2 - 1) * creekHalf(k) * margin;
+    p.set(q.x + side.x * off, .03, q.z + side.z * off);
+    return Math.abs(off) / creekHalf(k); // 0 no meio, 1 na beira
+  };
+  const slant = () => Math.atan2(screenY0(flowDir.x, flowDir.z), (flowDir.x - flowDir.z) * .7071); // inclinação da correnteza na tela
+  const screenY0 = (x, z) => -.3162 * (x + z);
+  for (let i = 0; i < 2600; i++) { at(); hsl(.6, .45, .035 + rnd() * .05); world.add(p, flowDir, col, 1, .14 + rnd() * .1, pick(".:,-"), slant(), 6); } // fundo
+  for (let i = 0; i < 2400; i++) { const e = at(); hsl(.57 + rnd() * .05, .4, .2 + rnd() * .22 + e * .1); world.add(p, flowDir, col, 1, .16 + rnd() * .14, pick("-=_-~"), slant(), 6); } // fios de correnteza
+  for (let k = 0; k < 330; k++) { // tufos de letrinhas boiando, em fileiras curtas
+    const e = at(.85); if (e < .3 && rnd() < .5) continue;
+    const x0 = p.x, z0 = p.z, l = .36 + rnd() * .34 + (e > .65 ? .15 : 0);
+    for (let row = 0; row < 2; row++) for (let i = 0; i < 2 + rnd() * 5; i++) {
+      p.set(x0 + i * .085 - row * .09, .05, z0 - i * .085 - row * .09); // fileira reta na tela
+      hsl(.58, .2, l * (.7 + rnd() * .5)); world.add(p, flowDir, col, 1, .15, pick("wvcsxzeoarnu"), 0, 6);
+    }
+  }
+  for (let i = 0; i < 1100; i++) { // faíscas de luar, mais juntas nas margens
+    at(1.02); if (rnd() < .55) { const q = rnd() < .5 ? -1 : 1, k = creekHalf(0); p.addScaledVector(side, q * k * .25 * rnd()); }
+    hsl(.58, .5, .55 + rnd() * .35); world.add(p, flowDir, col, 1, .1 + rnd() * rnd() * .2, pick("*+.'*"), 0, 7);
+  }
+}
+
+world = props;
+
+/* ---------- ciprestes: miolo preto + camadas de ramos ---------- */
+const black = new THREE.MeshBasicMaterial({ color: 0x000000, side: THREE.BackSide });
+const clumpAt = (a, j) => Math.sin(a * 4 + j * .55) * Math.sin(j * .9 + a * 2);
+const CROWN = 1.15; // altura onde a copa começa
+const profile = (t, h) => h * .14 * Math.pow(Math.sin(Math.PI * (.1 + t * .9)), .8) + .03;
+const cores = [];
+for (const [tx, tz, h] of trees) {
+  world.tree = cores.length + 1;
+  const base = H(tx, tz);
+  const levels = Math.round(h / .15), segs = 40;
+  const geo = new THREE.CylinderGeometry(1, 1, 1, segs, levels, true), at = geo.attributes.position;
+  for (let k = 0; k < at.count; k++) {
+    const iy = Math.floor(k / (segs + 1)), t = 1 - iy / levels; // anel e altura
+    const a = Math.atan2(at.getZ(k), at.getX(k)), row = t * Math.round(h / .15);
+    const w = profile(t, h) * (1 + .2 * clumpAt(a, row));
+    at.setXYZ(k, Math.cos(a) * w, CROWN + t * h, Math.sin(a) * w);
+  }
+  const core = new THREE.Mesh(geo, black.clone());
+  core.position.set(tx, base, tz); scene.add(core); cores.push(core);
+  // tronco: casca em sulcos, alargando no pé, com raízes, e caixa preta própria
+  const girth = .15 + h * .014, radius = y => girth * (1 + .9 * Math.pow(Math.max(0, 1 - y / .45), 2));
+  const stem = new THREE.CylinderGeometry(1, 1, 1, 14, 10, true), sp = stem.attributes.position;
+  for (let k = 0; k < sp.count; k++) {
+    const y = (sp.getY(k) + .5) * 1.7 - .15, r = radius(y) - .03;
+    const a = Math.atan2(sp.getZ(k), sp.getX(k));
+    sp.setXYZ(k, Math.cos(a) * r, y, Math.sin(a) * r);
+  }
+  core.add(new THREE.Mesh(stem, core.material));
+  const around = Math.round(girth * 6.283 / .07);
+  for (let y = .03; y < 1.5; y += .07) for (let i = 0; i < around; i++) {
+    const a = (i + rnd() * .5) / around * 6.283 + y * .35, ridge = Math.sin(a * 5 + Math.sin(y * 5 + tx));
+    const r = radius(y) + ridge * .018;
+    p.set(tx + Math.cos(a) * r, base + y + rnd() * .03, tz + Math.sin(a) * r);
+    n.set(Math.cos(a), .15, Math.sin(a)).normalize();
+    hsl(.065 + rnd() * .025, .38, .18 + (ridge + 1) * .11 + rnd() * .09);
+    world.add(p, n, col, 1, .17 + rnd() * .08, pick(ridge > 0 ? "|||l1!" : ";:(){"), (rnd() - .5) * .22, .25);
+  }
+  for (let k = 0; k < 5; k++) { // raízes
+    const a = k / 5 * 6.283 + tz + rnd() * .5, len = .25 + rnd() * .3;
+    for (let d = 0; d < len; d += .055) {
+      const r = radius(0) + d, x = tx + Math.cos(a) * r, z = tz + Math.sin(a) * r;
+      p.set(x, H(x, z) + .1 * (1 - d / len) + .02, z); hsl(.07, .32, .1 + rnd() * .1);
+      world.add(p, UP, col, 1, .17 - d * .12, pick("_-=~;".replace("~", ",")), Math.cos(a - .785) * -.4, .25);
+    }
+  }
+  const rows = Math.round(h / .15);
+  for (let j = 0; j < rows; j++) {
+    const t = j / rows, w = profile(t, h), count = Math.max(5, Math.round(w * 6.283 / .14));
+    const glyph = pick(["^^Ak", "Y^vk", "^x^*", "kY^^"]);
+    for (let i = 0; i < count; i++) {
+      const a = (i + (j % 2) * .5 + rnd() * .3) / count * 6.283;
+      const clump = clumpAt(a, j); // tufos de galhos
+      const ww = w * (1 + .2 * clump);
+      p.set(tx + Math.cos(a) * ww, base + CROWN + t * h + rnd() * .08, tz + Math.sin(a) * ww);
+      n.set(Math.cos(a), .35, Math.sin(a)).normalize();
+      hsl(.41 + rnd() * .04, .45, .08 + (clump + 1) * .12 + rnd() * .07);
+      world.add(p, n, col, 1, .23 + rnd() * .1, glyph[i % glyph.length], Math.cos(a - .785) * -.55 + (rnd() - .5) * .3, .25);
+    }
+  }
+}
+
+world.tree = 0;
+
+/* ---------- pedras ---------- */
+for (const [rx, rz, r] of rocks) {
+  const base = H(rx, rz); world.tree = onMesa(rx, rz) ? MESA_ID : 0;
+  const geo = new THREE.SphereGeometry(1, 32, 24), at = geo.attributes.position;
+  for (let i = 0; i < at.count; i++) {
+    n.fromBufferAttribute(at, i);
+    const k = r * (1 + .18 * Math.sin(n.x * 5) * Math.sin(n.z * 4 + 1)) + .03;
+    at.setXYZ(i, rx + n.x * k, base + Math.max(0, r * .25 + n.y * k * .75), rz + n.z * k);
+  }
+  scene.add(new THREE.Mesh(geo, black));
+  for (let i = 0; i < r * r * 700; i++) {
+    n.set(rnd() - .5, rnd() - .5, rnd() - .5).normalize(); if (n.y < -.2) n.y = -n.y;
+    const k = r * (1 + .18 * Math.sin(n.x * 5) * Math.sin(n.z * 4 + 1));
+    p.set(rx + n.x * k, r * .25 + n.y * k * .75, rz + n.z * k);
+    if (p.y < .05) continue;
+    p.y += base;
+    const up = Math.max(0, n.y), moss = up > .55 && Math.sin(p.x * 6) * Math.sin(p.z * 5) > .15;
+    if (moss) hsl(.3 + rnd() * .04, .4, .16 + rnd() * .16); // musgo discreto no topo
+    else hsl(.62, .14, .1 + up * .16 + rnd() * .14);
+    world.add(p, n, col, 1, .18 + rnd() * .17, pick(moss ? "%&*:" : "@#%80:;"), rnd() - .5);
+  }
+}
+world.tree = 0;
+
+/* ---------- terreno preto (só tapa o que está atrás) ---------- */
+const SINK = .35; // um pouco abaixo das letras, pra não cortar a metade delas
+const land = new THREE.PlaneGeometry(74, 74, 240, 240).rotateX(-Math.PI / 2);
+for (let i = 0, at = land.attributes.position; i < at.count; i++) at.setY(i, hills(at.getX(i), at.getZ(i)) - SINK);
+scene.add(new THREE.Mesh(land, black.clone())); scene.children.at(-1).material.side = THREE.DoubleSide;
+
+const mesaBlack = new THREE.MeshBasicMaterial({ color: 0x000000, side: THREE.DoubleSide });
+function solidMesh(tris) {
+  const geo = new THREE.BufferGeometry().setFromPoints(tris), m = new THREE.Mesh(geo, mesaBlack);
+  scene.add(m); return m;
+}
+// saliências do paredão: mais largo no pé, com blocos que avançam e recuam
+const bulge = (a, y) => .2 * Math.sin(a * 11 + y * 1.3) * Math.sin(y * 3.1 + a * 5) + .3 * (1 - y / MESA.h) ** 2;
+const CAVE = .87; // ângulo da boca da gruta, virada pra câmera
+const inCave = (a, y) => ((a - CAVE) * MESA.r / .95) ** 2 + (y / 1.9) ** 2 < 1;
+const mesaMeshes = [];
+{
+  const tris = [], SEG = 180, ROWS = 14, top = MESA.h - SINK;
+  const at = (i, j) => { const a = i / SEG * Math.PI * 2, y = j / ROWS * top, r = edge(a) + bulge(a, y) - (inCave(a, y) ? 1 : .22);
+    return new V(MESA.x + Math.cos(a) * r, j ? y : -.5, MESA.z + Math.sin(a) * r); };
+  for (let i = 0; i < SEG; i++) {
+    for (let j = 0; j < ROWS; j++) tris.push(at(i, j), at(i + 1, j), at(i, j + 1), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+    tris.push(at(i, ROWS), at(i + 1, ROWS), new V(MESA.x, top, MESA.z));
+  }
+  mesaMeshes.push(solidMesh(tris));
+  const ramp = [], u0 = RAMP.u0, du = (RAMP.u1 - u0) / 24, w = RAMP.w - .15;
+  const q = (u, y, s) => new V(MESA.x + u, y, MESA.z + s * w);
+  for (let i = 0; i < 24; i++) {
+    const a = u0 + i * du, b = a + du, ya = rampH(a) - SINK, yb = rampH(b) - SINK;
+    ramp.push(q(a, ya, -1), q(b, yb, -1), q(a, ya, 1), q(b, yb, -1), q(b, yb, 1), q(a, ya, 1));
+    for (const s of [-1, 1]) ramp.push(q(a, -.5, s), q(b, -.5, s), q(a, ya, s), q(b, -.5, s), q(b, yb, s), q(a, ya, s));
+  }
+  mesaMeshes.push(solidMesh(ramp));
+}
+
+/* ---------- letras do paredão: blocos de pedra em fiadas tortas, musgo caindo da borda ---------- */
+world.tree = MESA_ID;
+const hash = (a, b) => { const v = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return v - Math.floor(v); };
+// O grid achata o volume, então ele é pintado na própria letra: tom por face, luz na quina de cima, sombra embaixo.
+const FACE = Math.PI / 8, KEY = 2.0; // largura de cada face do paredão; ângulo de onde "vem a luz" (esquerda da tela)
+const faceTone = a => { const i = Math.floor(a / FACE); return .28 + 1.15 * Math.max(0, Math.cos((i + .5) * FACE - KEY)) ** 1.5 + (i % 2 ? .35 : 0); };
+function stone(u, y, face) { // u = distância andada ao longo da parede; face = tom do lado em que ela está
+  const v = (y + .12 * Math.sin(u * 1.7)) / .55, row = Math.floor(v), bu = u / 1.05 + hash(row, 1) * 3;
+  const tone = hash(Math.floor(bu), row), fy = v - row, fx = bu - Math.floor(bu);
+  let l = .28 + tone * .22 + rnd() * .03;
+    if (fy < .1 || fx < .07) l *= .35;                // fresta
+  hsl(.6 + tone * .04, .16, Math.min(.75, l * face));
+}
+const GRID = '~'; // fora do atlas (índice -1): o shader escolhe a letra pela casa do grid
+// Heightmap da pedra (u = distância ao longo da parede): a parede continua lisa, mas a luz enxerga esses volumes
+const step01 = THREE.MathUtils.smoothstep;
+function blockHeight(u, y) {
+  const v = (y + .12 * Math.sin(u * 1.7)) / .55, row = Math.floor(v), bu = u / 1.05 + hash(row, 1) * 3;
+  const fy = v - row, fx = bu - Math.floor(bu), tone = hash(Math.floor(bu), row);
+  const toEdge = Math.min(fx * 1.05, (1 - fx) * 1.05, fy * .55, (1 - fy) * .55); // distância até a fresta
+  return (.07 + tone * .08) * step01(toEdge, 0, .16)                            // bloco estufado, quina chanfrada
+    + .022 * Math.sin(u * 9 + y * 4) * Math.sin(y * 11 - u * 3);                 // pedra lascada
+}
+function archHeight(u, y) { // u medido a partir do meio da boca: aduelas do arco
+  const k = Math.hypot(u / .95, y / 1.9), f = Math.atan2(y / 1.9, u / .95) / .262;
+  const toEdge = Math.min((k - 1) * 1.3, (1.3 - k) * 1.3, (f - Math.floor(f)) * .36, (Math.ceil(f) - f) * .36);
+  return .1 * step01(toEdge, 0, .11);
+}
+const E = .025;
+const slope = (h, u, y) => [(h(u + E, y) - h(u - E, y)) / (2 * E), (h(u, y + E) - h(u, y - E)) / (2 * E)];
+const out = a => n.set(Math.cos(a), .2, Math.sin(a)).normalize();
+function put(a, r, y, [du, dy] = [0, 0]) { p.set(MESA.x + Math.cos(a) * r, y, MESA.z + Math.sin(a) * r); world.add(p, out(a), col, 1, du, GRID, dy); }
+for (let y = .02; y < MESA.h; y += .058) {
+  const count = Math.round(MESA.r * Math.PI * 2 / .05);
+  for (let i = 0; i < count; i++) {
+    const a = (i + rnd() * .6) / count * Math.PI * 2, yy = y + rnd() * .05, r = edge(a) + bulge(a, yy);
+    p.set(MESA.x + Math.cos(a) * r, yy, MESA.z + Math.sin(a) * r);
+    if (inCave(a, yy) || (onRamp(p.x, p.z) && yy < rampH(p.x - MESA.x))) continue;
+    stone(a * MESA.r, yy, faceTone(a));
+    const ridge = (a / FACE) % 1; // aresta entre duas faces: um filete claro e um escuro
+    if (ridge < .07) col.multiplyScalar(.35); else if (ridge > .9) col.multiplyScalar(1.8);
+    if (yy > MESA.h - .16) hsl(.6, .12, .5 + rnd() * .08);      // beirada de cima
+    else if (yy > MESA.h - .55) col.multiplyScalar(.4);         // sombra debaixo da beirada
+    else if (yy < .3) col.multiplyScalar(.55);                  // pé encostado no chão
+    const k = Math.hypot((a - CAVE) * MESA.r / .95, yy / 1.9);
+    if (k < 1.75 && Math.abs(a - CAVE) < 1) col.multiplyScalar(a < CAVE ? .3 : k < 1.45 ? .5 : 1);
+    put(a, r, yy, yy > MESA.h - .16 ? [0, -1.2] : slope(blockHeight, a * MESA.r, yy)); // a beirada vira pra cima
+  }
+}
+for (const s of [-1, 1]) for (let u = RAMP.u0; u < RAMP.u1; u += .05) for (let y = .02; y < rampH(u); y += .058) { // lados da rampa
+  p.set(MESA.x + u + rnd() * .05, y + rnd() * .05, MESA.z + s * RAMP.w);
+  if (onMesa(p.x, p.z)) continue;
+  stone(u + s * 7, p.y, .8);
+  if (p.y > rampH(u) - .13) hsl(.6, .12, .42 + rnd() * .08); // quina da rampa
+  n.set(0, .15, s).normalize();
+  const [du, dy] = slope(blockHeight, u + s * 7, p.y);
+  world.add(p, n, col, 1, -s * du, GRID, dy);
+}
+
+/* boca da gruta: arco saltado pra fora, com frente, lado de fora, parede de dentro e chão */
+const PORCH = .55, DEPTH = 1.1; // quanto o arco salta e quanto o túnel entra
+const arch = (f, k) => [CAVE + Math.cos(f) * k * .95 / MESA.r, Math.sin(f) * k * 1.9];
+for (let f = 0; f <= Math.PI; f += .012) {
+  const stoneJoint = (f / .262) % 1 < .12; // aduelas do arco
+  for (let k = 1; k <= 1.3; k += .016) { // frente
+    const [a, y] = arch(f, k), r = edge(a) + bulge(a, y) + PORCH;
+    const l = k < 1.06 || k > 1.24 ? .66 : stoneJoint ? .08 : .34 + hash(Math.floor(f / .262), 4) * .14;
+    hsl(.62, .12, l + rnd() * .03); put(a, r, y + .02, slope(archHeight, (a - CAVE) * MESA.r, y));
+  }
+  for (let d = .05; d < PORCH + .2; d += .05) { // lado de fora do arco: claro em cima e à esquerda, escuro à direita
+    const [a, y] = arch(f, 1.3), r = edge(a) + bulge(a, y) + PORCH - d;
+    hsl(.62, .14, .06 + .24 * Math.max(0, Math.sin(f - 1.9) * .5 + Math.sin(f) * .6 - .05) + rnd() * .02); put(a, r, y);
+  }
+  for (let d = .05; d < DEPTH; d += .05) { // parede de dentro: vai sumindo no escuro
+    const [a, y] = arch(f, .99), r = edge(a) + bulge(a, y) + PORCH - d;
+    hsl(.62, .14, .3 * (1 - d / DEPTH) ** 1.8 + .012); put(a, r, y);
+  }
+}
+for (let t = -1; t <= 1; t += .045) for (let d = 0; d < DEPTH; d += .05) { // soleira
+  const a = CAVE + t * .92 / MESA.r, r = edge(a) + bulge(a, 0) + PORCH - d;
+  hsl(.6, .1, .24 * (1 - d / DEPTH) ** 2 + .01); put(a, r, .03);
+}
+for (const t of [-1, 1]) { // os pés do arco também param o personagem
+  const a = CAVE + t * 1.15 * .95 / MESA.r, r = edge(a) + PORCH - .1;
+  solids.push({ x: MESA.x + Math.cos(a) * r, z: MESA.z + Math.sin(a) * r, r: .2 });
+}
+for (let i = 0; i < 1100; i++) { // capim claro na quina, pra marcar onde o topo acaba
+  const a = rnd() * Math.PI * 2, r = edge(a) + bulge(a, MESA.h) + .1 - rnd() * rnd() * .45;
+  p.set(MESA.x + Math.cos(a) * r, MESA.h + .04, MESA.z + Math.sin(a) * r);
+  if (onRamp(p.x, p.z)) continue;
+  hsl(.28 + rnd() * .1, .32, .17 + rnd() * .22);
+  world.add(p, UP, col, 1, .22 + rnd() * .2, "|", -.3 + (rnd() - .5) * .9, 1);
+}
+for (let k = 0; k < 380; k++) { // ramas penduradas, em tufos
+  const a = rnd() * Math.PI * 2, clump = Math.sin(a * 5 + 1) + Math.sin(a * 13);
+  if (clump < -.1) continue;
+  const len = .2 + rnd() * rnd() * 1.3 + Math.max(0, clump) * .45, drift = (rnd() - .5) * .25, light = rnd();
+  for (let d = -.08; d < len; d += .075) {
+    const y = MESA.h - d, b = a + drift * Math.max(0, d) / MESA.r + (rnd() - .5) * .04, r = edge(b) + bulge(b, y) + .12;
+    p.set(MESA.x + Math.cos(b) * r, y, MESA.z + Math.sin(b) * r);
+    if (inCave(b, y - .3) || (onRamp(p.x, p.z) && y < rampH(p.x - MESA.x) + .2)) continue;
+    for (let i = 0; i < (d < len * .6 ? 3 : 1); i++) {
+      const c = b + (rnd() - .5) * .07;
+      p.set(MESA.x + Math.cos(c) * r, y + (rnd() - .5) * .1, MESA.z + Math.sin(c) * r);
+      n.set(Math.cos(c), .5, Math.sin(c)).normalize();
+      hsl(.29 + light * .07 + rnd() * .03, .34, .1 + light * .13 + rnd() * .14);
+      world.add(p, n, col, 1, .14 + rnd() * .11, pick("%&*vY^x"), rnd() * 2 - 1);
+    }
+  }
+}
+world.tree = 0;
+
+const chunks = [], CHUNK = 6;
+// posição na tela (a câmera nunca gira, então dá pra calcular uma vez só)
+const screenX = (x, z) => (x - z) * .7071, screenY = (x, y, z) => -.3162 * x + .8944 * y - .3162 * z;
+for (const [c, order] of [[ground, 0], [props, 1]]) { // chão antes das árvores
+  c.shuffle(); // embaralhado, pra poder afinar no zoom
+  const cells = new Map(), pos = c.at.aPos.array;
+  for (let i = 0; i < c.geo.instanceCount; i++) {
+    const key = Math.floor(pos[i * 3] / CHUNK) + ',' + Math.floor(pos[i * 3 + 2] / CHUNK);
+    if (!cells.has(key)) cells.set(key, []);
+    cells.get(key).push(i);
+  }
+  for (const list of cells.values()) {
+    const geo = new THREE.InstancedBufferGeometry();
+    const rect = { x0: 1e9, x1: -1e9, y0: 1e9, y1: -1e9 };
+    for (const i of list) {
+      const x = pos[i * 3], y = pos[i * 3 + 1], z = pos[i * 3 + 2], sx = screenX(x, z), sy = screenY(x, y, z);
+      rect.x0 = Math.min(rect.x0, sx); rect.x1 = Math.max(rect.x1, sx); rect.y0 = Math.min(rect.y0, sy); rect.y1 = Math.max(rect.y1, sy);
+    }
+    geo.index = quad.index; geo.setAttribute('position', quad.attributes.position);
+    for (const name in c.at) {
+      const src = c.at[name].array, n = c.at[name].itemSize, dst = new Float32Array(list.length * n);
+      list.forEach((i, k) => dst.set(src.subarray(i * n, i * n + n), k * n));
+      geo.setAttribute(name, new THREE.InstancedBufferAttribute(dst, n));
+    }
+    geo.instanceCount = list.length;
+    const mesh = new THREE.Mesh(geo, material); mesh.renderOrder = order; mesh.frustumCulled = false; scene.add(mesh);
+    chunks.push({ geo, mesh, rect, total: list.length });
+  }
+  scene.remove(c.mesh); c.geo.dispose();
+}
+console.log("letras", chunks.reduce((a, c) => a + c.total, 0), "blocos", chunks.length);
+let shownH = 0;
+function detail(h) { // h = altura da visão: quanto maior, mais longe
+  const keep = THREE.MathUtils.clamp(Math.pow(11 / h, .9), .68, 1);
+  for (const c of chunks) c.geo.instanceCount = Math.round(c.total * keep);
+  uni.uGrow.value = 1 / Math.sqrt(keep);
+}
+
+function cull() { // liga só os blocos cujo retângulo encosta na tela
+  const cx = screenX(look.x, look.z), cy = screenY(look.x, look.y + 1, look.z), pad = 1.1; // folga: tamanho e balanço das letras
+  const hw = viewH * innerWidth / innerHeight / 2 + pad, hh = viewH / 2 + pad;
+  for (const { mesh, rect } of chunks) mesh.visible = rect.x1 > cx - hw && rect.x0 < cx + hw && rect.y1 > cy - hh && rect.y0 < cy + hh;
+}
+
+/* ---------- personagem: corpo preto sólido coberto de letras ---------- */
+const hero = new THREE.Group(), body = new THREE.Group();
+hero.add(body); scene.add(hero); body.scale.setScalar(1.45);
+const parts = [];
+const noDraw = new THREE.MeshBasicMaterial({ visible: false });
+const backBlack = new THREE.MeshBasicMaterial({ color: 0x000000, side: THREE.BackSide });
+const bothBlack = new THREE.MeshBasicMaterial({ color: 0x000000, side: THREE.DoubleSide });
+function part(geo, color, chars, x, y, z, parent = body) {
+  const m = new THREE.Mesh(geo, noDraw); m.position.set(x, y, z); parent.add(m);
+  // a caixa é um pouco maior que a peça, pra ir até a borda das letras
+  const o = geo.parameters, e = .035;
+  const big = geo.type === 'SphereGeometry' ? new THREE.SphereGeometry(o.radius + e, 12, 10)
+    : geo.type === 'ConeGeometry' ? new THREE.ConeGeometry(o.radius, o.height, 14, 1, true)
+    : new THREE.CylinderGeometry(o.radiusTop + e, o.radiusBottom + e, o.height + e, 16, 1, true, o.thetaStart, o.thetaLength);
+  m.add(new THREE.Mesh(big, o.thetaLength < 6 || geo.type === 'ConeGeometry' ? bothBlack : backBlack)); // o chapéu esconde o topo da cabeça
+  parts.push({ m, color, chars }); return m;
+}
+const STEEL = 0x9fb0c8, CAPE = 0xb0202e, ROBE = 0x3d4f86, PANTS = 0x8a6a52, BOOT = 0x8a6c58, SKIN = 0xf0b888, GOLD = 0xe0b040;
+const cyl = (a, b, h) => new THREE.CylinderGeometry(a, b, h, 14, 1, true);
+const torso = part(cyl(.19, .11, .54), STEEL, "#", 0, 1.38, 0); torso.scale.z = .68;
+part(cyl(.09, .22, .12), STEEL, "#", 0, 1.64, 0).scale.z = .75; // ombreiras numa peça só
+part(cyl(.135, .14, .09), GOLD, "#", 0, 1.09, 0).scale.z = .8;
+const skirt = part(cyl(.135, .27, .78), ROBE, "#", 0, .66, 0); skirt.scale.z = .8;
+part(cyl(.27, .285, .07), GOLD, "#", 0, .245, 0).scale.z = .8; // barra
+part(cyl(.042, .048, .14), SKIN, "#", 0, 1.75, 0);
+part(new THREE.SphereGeometry(.125, 14, 12), SKIN, "#", 0, 1.9, .01);
+part(new THREE.ConeGeometry(.21, .2, 16, 1, true), CAPE, "#", 0, 2.11, 0);
+function limb(x, y, parent = body) {
+  const pivot = new THREE.Group(); pivot.position.set(x, y, 0); parent.add(pivot); return pivot;
+}
+const legL = limb(-.1, 1.0), legR = limb(.1, 1.0);
+for (const leg of [legL, legR]) {
+  part(cyl(.07, .05, .66), PANTS, "#", 0, -.34, 0, leg);
+  part(cyl(.062, .055, .28), BOOT, "#", 0, -.8, 0, leg);
+  part(new THREE.SphereGeometry(.072, 10, 8), BOOT, "#", 0, -.93, .07, leg);
+}
+const armL = limb(-.3, 1.63), armR = limb(.3, 1.63);
+armL.rotation.z = -.14;
+for (const arm of [armL, armR]) {
+  part(cyl(.066, .048, .36), STEEL, "#", 0, -.18, 0, arm);
+  part(cyl(.052, .042, .34), STEEL, "#", 0, -.52, 0, arm);
+  part(new THREE.SphereGeometry(.052, 8, 6), SKIN, "#", 0, -.73, 0, arm);
+}
+armR.rotation.x = -1.15;
+part(cyl(.028, .024, .75), 0xb07840, "#", .3, 1.42, .67);
+const tip = new THREE.Object3D(); tip.position.set(.3, 1.92, .67); body.add(tip);
+
+// fileiras de letras dando a volta em cada peça, como uma malha tricotada
+const samples = [];
+for (const { m, color, chars } of parts) {
+  const o = m.geometry.parameters, sphere = m.geometry.type === 'SphereGeometry';
+  const rTop = o.radiusTop ?? 0, rBot = o.radiusBottom ?? o.radius, h = sphere ? Math.PI * o.radius : o.height;
+  const start = sphere ? 0 : o.thetaStart ?? 0, len = sphere ? Math.PI * 2 : o.thetaLength ?? Math.PI * 2, base = new THREE.Color(color);
+  const rows = Math.max(3, Math.round(h / .03));
+  for (let j = 0; j <= rows; j++) {
+    const v = j / rows;
+    const rad = sphere ? o.radius * Math.sin(v * Math.PI) : rTop + (rBot - rTop) * v;
+    const y = sphere ? o.radius * Math.cos(v * Math.PI) : h * (.5 - v);
+    const count = Math.max(1, Math.round(rad * len / .03));
+    for (let i = 0; i < count; i++) {
+      const a = start + len * (i + (j % 2) * .5) / count;
+      const nn = sphere ? new V(Math.sin(a) * rad, y, Math.cos(a) * rad) : new V(Math.sin(a), (rBot - rTop) / h, Math.cos(a));
+      samples.push({ m, at: new V(Math.sin(a) * rad, y, Math.cos(a) * rad), n: nn.normalize(),
+        col: (color === SKIN && sphere && Math.cos(a) < .2 && o.radius > .1 ? new THREE.Color(0x3a2416)
+          : color === ROBE && Math.cos(a) > .965 ? new THREE.Color(GOLD) // faixa dourada na frente da veste
+          : base.clone()).multiplyScalar(!sphere && j >= rows - 1 ? .4 : !sphere && j === 0 ? 1.45 : 1) // quina: claro em cima, escuro embaixo
+          .multiplyScalar(color === ROBE ? .8 + .3 * Math.abs(Math.cos(a * 6)) : .78 + rnd() * .28),
+        size: .1, ch: '~', ang: 0 });
+    }
+  }
+}
+// capa: cai dos ombros em colunas, com dobras, barra irregular e uma caixa preta atrás
+const capeNode = new THREE.Object3D(); body.add(capeNode);
+const NU = 16, NV = 18, capeGeo = new THREE.PlaneGeometry(1, 1, NU, NV);
+const capeFill = new THREE.Mesh(capeGeo, bothBlack); capeFill.frustumCulled = false; body.add(capeFill);
+function capePoint(u, v, t, move, out) { // u: -1..1 de lado a lado, v: 0 no ombro, 1 na barra
+  const fold = Math.cos(u * Math.PI * 2.5);
+  const hem = 1.28 - .1 * Math.abs(Math.sin(u * 7.3));
+  out.set(u * (.2 + .13 * v),
+    1.68 - v * hem + v * v * .22 * move,
+    -.2 - v * .1 - fold * .05 * v - v * v * .42 * move - Math.sin(t * (3 + 5 * move) - v * 4 + u * 2) * (.015 + .05 * move) * v);
+  return out;
+}
+const capeColor = new THREE.Color(0xb0202e);
+for (let a = 0; a <= 40; a++) for (let b = 0; b <= 58; b++) {
+  const u = a / 20 - 1, v = b / 58, shade = .72 + .32 * Math.cos(u * Math.PI * 2.5);
+  samples.push({ m: capeNode, cape: [u, v], at: new V(), n: new V(u * .3, .25, -1).normalize(),
+    col: capeColor.clone().multiplyScalar(b > 55 || Math.abs(u) === 1 ? 1.3 : shade), size: .1, ch: '~', ang: 0 });
+}
+function updateCape(t, move) {
+  const at = capeGeo.attributes.position;
+  for (let k = 0; k < at.count; k++) {
+    capePoint((k % (NU + 1)) / NU * 2 - 1, Math.floor(k / (NU + 1)) / NV * .96, t, move, p);
+    at.setXYZ(k, p.x, p.y, p.z);
+  }
+  at.needsUpdate = true;
+  // de costas, a caixa preta da capa vem pra frente do tronco (só em profundidade)
+  const c = Math.cos(hero.rotation.y), sn = Math.sin(hero.rotation.y);
+  const back = -(sn + c) > -.2 ? .19 / 1.45 : 0;
+  capeFill.position.set(.632 * (c - sn), .447, .632 * (sn + c)).multiplyScalar(back);
+  for (const s of samples) if (s.cape) capePoint(s.cape[0], s.cape[1], t, move, s.at).z -= .012;
+}
+const heroCloud = cloud(samples.length + 80, true);
+heroCloud.mesh.renderOrder = -1; // desenhado antes das folhas, pra aparecer através delas
+const flameColor = [new THREE.Color(1, .9, .45), new THREE.Color(1, .5, .08), new THREE.Color(.8, .15, .02)];
+function drawHero(t) {
+  hero.updateMatrixWorld(true);
+  samples.forEach((s, i) => {
+    p.copy(s.at).applyMatrix4(s.m.matrixWorld);
+    n.copy(s.n).transformDirection(s.m.matrixWorld);
+    heroCloud.set(i, p, n, s.col, 1, s.size, s.ch, s.ang, s.cape ? 5 : s.m.geometry?.type === 'ConeGeometry' ? 4 : 3);
+  });
+  tip.getWorldPosition(uni.uTorch.value);
+  for (let i = 0; i < 80; i++) { // chama: letras que sobem e somem
+    const life = (t * (1.1 + (i % 7) * .13) + i * .618) % 1, w = (1 - life) * .2;
+    p.copy(uni.uTorch.value);
+    p.x += Math.sin(i * 12.9 + t * 4) * w; p.z += Math.cos(i * 7.3 + t * 3) * w; p.y += life * .8 - .1;
+    heroCloud.set(samples.length + i, p, UP, flameColor[Math.min(2, Math.floor(life * 3))], 1,
+      .2 * (1 - life) + .06, "^*&%8'"[i % 6], Math.sin(i + t * 6) * .4, 2);
+  }
+  heroCloud.geo.instanceCount = samples.length + 80; heroCloud.flush();
+}
+
+/* ---------- câmera isométrica ---------- */
+const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 1, 200);
+const ISO = new V(1, Math.SQRT1_2 * 1.0, 1).normalize().multiplyScalar(60); // ~26,6°, a inclinação dos jogos isométricos 2:1
+let viewH = 11;
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  const w = viewH * innerWidth / innerHeight;
+  Object.assign(camera, { left: -w / 2, right: w / 2, top: viewH / 2, bottom: -viewH / 2 });
+  camera.updateProjectionMatrix();
+  if (viewH !== shownH) detail(shownH = viewH);
+}
+addEventListener('resize', resize); resize();
+
+/* ---------- controles ---------- */
+const keys = new Set();
+addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  keys.add(e.code);
+  if (e.code.startsWith('Arrow')) e.preventDefault();
+  if (e.code === 'KeyT' && !e.repeat) { uni.uShadow.value = 1 - uni.uShadow.value; frames = 0; since = performance.now(); }
+});
+addEventListener('keyup', e => keys.delete(e.code));
+addEventListener('blur', () => keys.clear());
+addEventListener('wheel', e => { viewH = THREE.MathUtils.clamp(viewH + Math.sign(e.deltaY) * 1.2, 7, 20); resize(); }, { passive: true });
+
+window.claude?.hot?.snapshot(() => ({ x: hero.position.x, z: hero.position.z }));
+const restore = s => { if (Number.isFinite(s?.x)) hero.position.set(s.x, H(s.x, s.z), s.z); };
+if (window.claude?.hot?.ready) window.claude.hot.ready(restore); else restore(window.claude?.hot?.data);
+
+/* ---------- quanto do personagem está escondido ---------- */
+let hidden = [];
+function coverage(already) { // testa 21 pontos do corpo contra a silhueta de cada copa, como aparecem na tela
+  const found = new Set(); let count = 0;
+  for (const y of [.2, .6, 1, 1.45, 1.85, 2.25, 2.65]) for (const side of [-.3, 0, .3]) {
+    const px = hero.position.x + side * .707, pz = hero.position.z - side * .707;
+    let inside = false;
+    trees.forEach(([tx, tz, h], i) => {
+      const dx = px - tx, dz = pz - tz, base = H(tx, tz);
+      if (dx + dz >= 0) return; // a árvore está atrás do ponto
+      const sx = (dx - dz) * .707, sy = -.316 * dx + .894 * (hero.position.y + y - base) - .316 * dz;
+      const t = (sy / .894 - CROWN) / h;
+      if (t < 0 || t > 1) return;
+      if (Math.abs(sx) < h * .14 * Math.pow(Math.sin(Math.PI * (.1 + t * .9)), .8) + .1) { inside = true; found.add(i); }
+    });
+    if (inside) count++;
+  }
+  // começa com metade coberta; só volta ao normal abaixo de um terço
+  return count / 21 >= (already ? .34 : .5) ? [...found] : [];
+}
+
+function behindMesa(already) { // mesma regra das árvores: metade do corpo tapada pra ficar translúcido
+  let count = 0;
+  for (const y of [.2, .6, 1, 1.45, 1.85, 2.25, 2.65]) for (const side of [-.3, 0, .3]) {
+    const px = hero.position.x + side * .707, py = hero.position.y + y, pz = hero.position.z - side * .707;
+    for (let k = .3; k < 14; k += .2) { // anda do ponto em direção à câmera
+      const x = px + .632 * k, z = pz + .632 * k;
+      if ((onMesa(x, z) || onRamp(x, z)) && py + .447 * k < H(x, z)) { count++; break; }
+    }
+  }
+  return count / 21 >= (already ? .34 : .5);
+}
+
+const occluders = [...trees.map(([x, z, h]) => [x, z, h * .1, H(x, z) + h + CROWN]), ...rocks.map(([x, z, r]) => [x, z, r * .9, H(x, z) + r * 1.1])];
+function shadowCasters() { // o personagem e os 7 obstáculos mais perto da tocha
+  const t = uni.uTorch.value;
+  occluders.sort((a, b) => Math.hypot(a[0] - t.x, a[1] - t.z) - a[2] - Math.hypot(b[0] - t.x, b[1] - t.z) + b[2]);
+  uni.uOcc.value[0].set(hero.position.x, hero.position.z, .22, hero.position.y + 2.2);
+  for (let i = 1; i < 8; i++) uni.uOcc.value[i].set(...occluders[i - 1]);
+}
+
+/* ---------- contador de FPS: média a cada meio segundo ---------- */
+let frames = 0, since = performance.now();
+function countFps() {
+  frames++;
+  const now = performance.now();
+  if (now - since < 500) return;
+  document.getElementById('fps').innerHTML = `<b>${Math.round(frames * 1000 / (now - since))}</b> FPS · sombra ${uni.uShadow.value ? 'ligada' : 'desligada'}`;
+  frames = 0; since = now;
+}
+
+/* ---------- loop ---------- */
+const clock = new THREE.Clock(), look = hero.position.clone();
+let walk = 0, amount = 0, face = Math.PI / 4;
+let covered = false;
+function canStand(x, z, from) { // não sobe nem cai do paredão: só pela rampa
+  const h = H(x, z);
+  if (Math.abs(h - from) > .4) return false;
+  for (let i = 0; i < 8; i++) if (Math.abs(H(x + Math.cos(i * .785) * .3, z + Math.sin(i * .785) * .3) - h) > .5) return false;
+  return true;
+}
+const down = (...k) => k.some(c => keys.has(c)) ? 1 : 0;
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), .05), t = clock.elapsedTime;
+  const right = down('KeyD','ArrowRight') - down('KeyA','ArrowLeft');
+  const upKey = down('KeyW','ArrowUp') - down('KeyS','ArrowDown');
+  // direções relativas à tela isométrica
+  const x = right - upKey, z = -right - upKey;
+  const moving = x || z, run = down('ShiftLeft','ShiftRight');
+  if (moving) {
+    const q = hero.position, l = Math.hypot(x, z), v = (run ? 5.5 : 3) * (creekD(q.x, q.z) < 0 ? .65 : 1);
+    const ox = q.x, oz = q.z;
+    q.x += x / l * v * dt; q.z += z / l * v * dt;
+    for (const s of solids) {
+      const dx = q.x - s.x, dz = q.z - s.z, d = Math.hypot(dx, dz), min = s.r + .35;
+      if (d < min && d > 0) { q.x = s.x + dx / d * min; q.z = s.z + dz / d * min; }
+    }
+    const far = Math.hypot(q.x, q.z);
+    if (far > R) { q.x *= R / far; q.z *= R / far; }
+    if (!canStand(q.x, q.z, q.y)) { // encostou na parede: tenta deslizar num eixo só
+      if (canStand(q.x, oz, q.y)) q.z = oz; else if (canStand(ox, q.z, q.y)) q.x = ox; else { q.x = ox; q.z = oz; }
+    }
+    q.y = H(q.x, q.z);
+    face = Math.atan2(x, z);
+    walk += dt * (run ? 13 : 8.5);
+  }
+  hero.rotation.y += Math.atan2(Math.sin(face - hero.rotation.y), Math.cos(face - hero.rotation.y)) * Math.min(1, dt * 12);
+  amount += ((moving ? 1 : 0) - amount) * Math.min(1, dt * 10);
+  const swing = Math.sin(walk) * .42 * amount;
+  legL.rotation.x = swing; legR.rotation.x = -swing; armL.rotation.x = -swing * .8;
+  body.position.y = -.16 * THREE.MathUtils.clamp(-creekD(hero.position.x, hero.position.z) * 2.5, 0, 1) + Math.abs(Math.cos(walk)) * .08 * amount + Math.sin(t * 2) * .012;
+  updateCape(t, amount);
+
+  uni.uTime.value = t; uni.uPlayer.value.copy(hero.position);
+  hidden = coverage(hidden.length > 0);
+  trees.forEach(([tx, tz, h], i) => {
+    const covers = hidden.includes(i);
+    const fade = uni.uFade.value[i + 1] += ((covers ? .22 : 1) - uni.uFade.value[i + 1]) * Math.min(1, dt * 8);
+    const core = cores[i], m = core.material, see = fade < .98;
+    if (m.transparent !== see) { m.transparent = see; m.depthWrite = !see; m.needsUpdate = true; }
+    m.opacity = see ? fade : 1;
+    for (const part of [core, ...core.children]) part.renderOrder = see ? 2 : 0;
+  });
+  covered = behindMesa(covered);
+  const mf = uni.uFade.value[MESA_ID] += ((covered ? .22 : 1) - uni.uFade.value[MESA_ID]) * Math.min(1, dt * 8);
+  const thin = mf < .98;
+  if (mesaBlack.transparent !== thin) { mesaBlack.transparent = thin; mesaBlack.depthWrite = !thin; mesaBlack.needsUpdate = true; }
+  mesaBlack.opacity = thin ? mf : 1; for (const m of mesaMeshes) m.renderOrder = thin ? 2 : 0;
+  uni.uFlick.value = 1 + .12 * Math.sin(t * 13) + .08 * Math.sin(t * 23.7);
+  drawHero(t);
+  shadowCasters();
+  look.lerp(hero.position, 1 - Math.exp(-dt * 6));
+  camera.position.copy(look).add(ISO);
+  camera.lookAt(look.x, look.y + 1, look.z);
+  cull();
+  renderer.render(scene, camera);
+  countFps();
+});
+</script>
+</body>
+</html>
